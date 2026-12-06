@@ -53,28 +53,15 @@
 最新版本: [![Latest release](https://img.shields.io/github/release/Gegenbauer/CatSpy.svg)](https://github.com/Gegenbauer/CatSpy/releases/latest)
 
 ## 启动应用
-### 使用安装包安装后打开
-#### macOS
-在 macOS 上，由于应用未签名，可能会提示无法打开，此时按如下操作打开
-
-1. 打开 dmg 文件，将应用拖到应用程序文件夹
-2. launchpad 中找到应用，打开应用
-3. 关闭弹出的警告框
-  
-  ![macOS_open_warning.png](pic%2FmacOS_open_warning.png)
-
-4. 打开系统设置 -> 隐私与安全 -> 找到安全 -> 点击打开
-  
-  ![macOS_grant_open_permission.png](pic%2FmacOS_grant_open_permission.png)
-
-5. 再次打开应用
-
+### 使用预编译包运行
 #### Linux
-安装好 deb 后，可以在应用菜单中找到应用图标，点击打开应用
+安装好 deb 后，可以在应用菜单中找到应用图标，点击打开应用。
 
 #### Windows
-安装好 msi 后，可以在应用菜单中找到应用图标，点击打开应用
-但需要注意，安装目录最好不要放在 C 盘，因为 C 盘有可能会有权限问题
+下载 `CatSpy-<version>-portable-win-x64.zip`，解压到任意目录后运行 `CatSpy.exe` 即可。不写注册表也不安装文件，整个目录可以随意移动或删除。
+
+#### macOS
+不提供预编译的 macOS 安装包，需要时可在本地执行 `./gradlew createReleaseDistributable` 自行构建。
 
 ### 使用 jar 包运行
 ```bash

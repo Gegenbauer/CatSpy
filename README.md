@@ -54,29 +54,15 @@ English | [简体中文](README_CN.md)
 Latest Release: [![Latest release](https://img.shields.io/github/release/Gegenbauer/CatSpy.svg)](https://github.com/Gegenbauer/CatSpy/releases/latest)
 
 ## Launching the Application
-### Running After Installation from Packages
-#### macOS
-On macOS, due to the application being unsigned, you may encounter an error indicating it cannot be opened. In such cases, follow these steps to open it:
-
-1. Open the dmg file and drag the application to the Applications folder.
-2. Find the application in the launchpad and open it.
-3. Dismiss the warning box that appears.
-   
-   ![macOS_open_warning.png](pic%2FmacOS_open_warning.png)
-
-4. Navigate to System Preferences -> Privacy & Security -> Security and click `Open`.
-   
-   ![macOS_grant_open_permission.png](pic%2FmacOS_grant_open_permission.png)
-
-5. Attempt to open the application again.
-
+### Running a Prebuilt Package
 #### Linux
 After installing the .deb package, you can find the application icon in the application menu. Click on it to open the application.
 
 #### Windows
-After installing the .msi package, you can find the application icon in the application menu. Click on it to open the application. 
+Download `CatSpy-<version>-portable-win-x64.zip`, extract it anywhere and run `CatSpy.exe`. Nothing is installed, so the folder can be moved or removed at will.
 
-However, please note that it's advisable not to install the application in the C drive as it may encounter permission issues.
+#### macOS
+No prebuilt macOS package is published. Build one locally with `./gradlew createReleaseDistributable`.
 
 ### Running with JAR File
 ```bash
