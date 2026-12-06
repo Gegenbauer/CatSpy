@@ -4,6 +4,8 @@ import com.malinskiy.adam.request.device.Device
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.gegenbauer.catspy.concurrency.GIO
 import me.gegenbauer.catspy.concurrency.GlobalEventManager
 import me.gegenbauer.catspy.concurrency.IgnoreFastCallbackScheduler
 import me.gegenbauer.catspy.concurrency.OpenAdbPathSettingsEvent
@@ -13,7 +15,9 @@ import me.gegenbauer.catspy.context.ServiceManager
 import me.gegenbauer.catspy.databinding.bind.bindDual
 import me.gegenbauer.catspy.databinding.property.support.visibilityProperty
 import me.gegenbauer.catspy.ddmlib.adb.AdbConf
+import me.gegenbauer.catspy.ddmlib.adb.AdbServerStartResult
 import me.gegenbauer.catspy.ddmlib.adb.isServerRunning
+import me.gegenbauer.catspy.ddmlib.adb.isSuccess
 import me.gegenbauer.catspy.ddmlib.adb.startServer
 import me.gegenbauer.catspy.ddmlib.device.AdamDeviceMonitor
 import me.gegenbauer.catspy.ddmlib.device.AdbServerStatusListener
@@ -31,11 +35,13 @@ import me.gegenbauer.catspy.strings.STRINGS
 import me.gegenbauer.catspy.utils.ui.Key
 import me.gegenbauer.catspy.utils.ui.registerStroke
 import me.gegenbauer.catspy.utils.ui.setWidth
+import me.gegenbauer.catspy.utils.ui.showWarningDialog
 import me.gegenbauer.catspy.view.button.IconBarButton
 import me.gegenbauer.catspy.view.combobox.readOnlyComboBox
 import me.gegenbauer.catspy.view.panel.StatusBar
 import java.awt.Component
 import java.io.File
+import javax.swing.SwingUtilities
 
 class DeviceLogMainPanel : BaseLogMainPanel(), LogMetadataChangeListener {
     override val tag: String = "DeviceLogMainPanel"
@@ -59,18 +65,11 @@ class DeviceLogMainPanel : BaseLogMainPanel(), LogMetadataChangeListener {
     override fun onSetup(bundle: Bundle?) {
         super.onSetup(bundle)
 
-        checkAdbPath()
         adbServerStatusWarningBtn.addActionListener {
             showAdbPathSettings()
         }
 
         deviceManager.tryStartMonitor()
-        scope.launch {
-            if (!isServerRunning()) {
-                startServer(AdbConf(SettingsManager.adbPath))
-            }
-        }
-
         logMetadataManager.addOnMetadataChangeListener(this)
     }
 
@@ -104,6 +103,61 @@ class DeviceLogMainPanel : BaseLogMainPanel(), LogMetadataChangeListener {
         return true
     }
 
+    /**
+     * The device tab requires a working ADB server; this adds feedback beyond the monitor:
+     * explain an invalid path with a settings shortcut, and report startup failures instead of an empty list
+     */
+    private fun ensureAdbServerReady() {
+        val adbPath = SettingsManager.adbPath
+        if (adbPath.isEmpty() || File(adbPath).exists().not()) {
+            promptAdbPathMissing()
+            return
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.GIO) { startServerIfNeeded(adbPath) }
+            if (result.isSuccess) return@launch
+            promptAdbServerStartFailed(result)
+        }
+    }
+
+    private fun startServerIfNeeded(adbPath: String): AdbServerStartResult {
+        if (isServerRunning()) return AdbServerStartResult.SUCCESS
+        return startServer(AdbConf(adbPath))
+    }
+
+    private fun promptAdbPathMissing() {
+        val openSettings = showWarningDialog(
+            SwingUtilities.getWindowAncestor(this),
+            EMPTY_STRING,
+            STRINGS.ui.adbPathMissingMessage,
+            listOf(
+                STRINGS.ui.openAdbSettings to { true },
+                STRINGS.ui.cancel to { false }
+            )
+        )
+        if (openSettings) showAdbPathSettings()
+    }
+
+    private fun promptAdbServerStartFailed(result: AdbServerStartResult) {
+        val message = when (result) {
+            AdbServerStartResult.FAILURE_FILE_NOT_EXIST,
+            AdbServerStartResult.FAILURE_WRONG_EXECUTABLE,
+            AdbServerStartResult.FAILURE_ADB_PATH_UNSPECIFIED -> STRINGS.ui.adbPathInvalid
+
+            else -> STRINGS.ui.adbServerStartFailedMessage
+        }
+        val retry = showWarningDialog(
+            SwingUtilities.getWindowAncestor(this),
+            EMPTY_STRING,
+            message,
+            listOf(
+                STRINGS.ui.retry to { true },
+                STRINGS.ui.openAdbSettings to { false }
+            )
+        )
+        if (retry) ensureAdbServerReady() else showAdbPathSettings()
+    }
+
     private fun showAdbPathSettings() {
         GlobalEventManager.publish(OpenAdbPathSettingsEvent)
     }
@@ -114,6 +168,7 @@ class DeviceLogMainPanel : BaseLogMainPanel(), LogMetadataChangeListener {
             delay(200)
             deviceManager.registerDevicesListener(devicesChangeObserver)
             deviceManager.registerAdbServerStatusListener(adbStatusChangeObserver)
+            ensureAdbServerReady()
         }
     }
 
