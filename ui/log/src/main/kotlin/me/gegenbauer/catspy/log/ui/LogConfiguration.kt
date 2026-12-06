@@ -27,6 +27,7 @@ class LogConfiguration(
     private val bufferSelectPanel: ILogcatLogBufferSelectPanel = LogcatLogBufferSelectPanel(),
     private val logRenderer: LogRenderer = LogRenderer(),
     private val observableLogMetadata: ObservableProperty<LogMetadata> = ObservableProperty(),
+    val indexEnabled: Boolean = false,
     override val contexts: Contexts = Contexts.default,
 ) : IFilterManager by filterManager,
     IFavoriteFilterPanel by filterManager,

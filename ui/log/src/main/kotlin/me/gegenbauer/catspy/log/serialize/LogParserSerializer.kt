@@ -136,41 +136,75 @@ class SerializableLogParser(
     private lateinit var levelKeywords: Set<String>
 
     @Transient
-    private lateinit var parseResult: Array<String>
+    private var fastSplitter: FastLineSplitter? = null
 
     @Transient
-    private lateinit var defaultParseResult: Array<String>
+    private var columnCount: Int = 0
+
+    /**
+     * Thread-local default result array; parallel scans would corrupt a shared array.
+     */
+    @Transient
+    private var defaultResultCache: ThreadLocal<Array<String>>? = null
+
+    /**
+     * Whether every parsed part comes directly from the raw line by splitting or merging.
+     * The filter pipeline uses this to skip parsing via definite-miss raw-text checks.
+     */
+    val supportsLinePreCheck: Boolean
+        get() = splitToPartsOp !is ExistedParserOp
 
     fun setLogMetadata(logMetadataModel: LogMetadataModel) {
-        val levelKeywords = logMetadataModel.levels.map { it.level.keyword }.toSet()
-        val columnCount = logMetadataModel.columns.filter { it.isParsed }.size
-        this.levelKeywords = levelKeywords
-        parseResult = Array(columnCount) { EMPTY_STRING }
-        defaultParseResult = Array(columnCount) { EMPTY_STRING }
+        levelKeywords = logMetadataModel.levels.map { it.level.keyword }.toSet()
+        columnCount = logMetadataModel.columns.count { it.isParsed }
+        fastSplitter = FastLineSplitter.of(splitToPartsOp, trimOps)
+        defaultResultCache = ThreadLocal.withInitial { Array(columnCount) { EMPTY_STRING } }
     }
 
     override fun parse(
         line: String,
         parseMetadata: LogParser.ParseMetadata
     ): List<String> {
-        resetCache()
-        val splitResult = splitToPartsOp.process(sequenceOf(line), parseMetadata)
-        if (parseMetadata.levelColumn > 0) defaultParseResult[parseMetadata.levelColumn] = parseMetadata.defaultLevelTag
-        defaultParseResult[defaultParseResult.size - 1] = line
-
-        val parsedResult = applyTrimOps(splitResult, defaultParseResult, parseMetadata)
-        val isValidLog = (parseMetadata.levelColumn > 0)
-                && (parsedResult.size > parseMetadata.levelColumn)
-                && levelKeywords.contains(parsedResult[parseMetadata.levelColumn])
-        if (isValidLog) {
-            return parsedResult
+        val splitter = fastSplitter
+        if (splitter != null) {
+            val parts = splitter.split(line)
+            return if (isValidLog(parts, parseMetadata)) parts else defaultResult(line, parseMetadata)
         }
-        return defaultParseResult.toList()
+        return parseGeneric(line, parseMetadata)
     }
 
-    private fun resetCache() {
-        parseResult.fill(EMPTY_STRING)
-        defaultParseResult.fill(EMPTY_STRING)
+    private fun isValidLog(parts: List<String>, parseMetadata: LogParser.ParseMetadata): Boolean {
+        val levelColumn = parseMetadata.levelColumn
+        return levelColumn > 0 && parts.size > levelColumn && levelKeywords.contains(parts[levelColumn])
+    }
+
+    /** Keep unparsable lines as raw text padded to the column count, matching the generic path. */
+    private fun defaultResult(line: String, parseMetadata: LogParser.ParseMetadata): List<String> {
+        return defaultParts(line, parseMetadata).toList()
+    }
+
+    /** Fill the reusable result array: default level tag and raw line in the last column. */
+    private fun defaultParts(line: String, parseMetadata: LogParser.ParseMetadata): Array<String> {
+        val cache = defaultResultCache?.get() ?: return arrayOf(line)
+        cache.fill(EMPTY_STRING)
+        val levelColumn = parseMetadata.levelColumn
+        if (levelColumn in 1 until cache.size) {
+            cache[levelColumn] = parseMetadata.defaultLevelTag
+        }
+        if (cache.isNotEmpty()) {
+            cache[cache.size - 1] = line
+        }
+        return cache
+    }
+
+    private fun parseGeneric(
+        line: String,
+        parseMetadata: LogParser.ParseMetadata
+    ): List<String> {
+        val splitResult = splitToPartsOp.process(sequenceOf(line), parseMetadata)
+        val defaultParts = defaultParts(line, parseMetadata)
+        val parsedResult = applyTrimOps(splitResult, defaultParts, parseMetadata)
+        return if (isValidLog(parsedResult, parseMetadata)) parsedResult else defaultParts.toList()
     }
 
     private fun applyTrimOps(
@@ -200,6 +234,155 @@ class SerializableLogParser(
     }
 }
 
+/**
+ * Fast implementation of the whitespace-separated parsing pipeline.
+ *
+ * The generic path uses regex split, two Sequence pipelines and StringBuilder per line.
+ * This class performs the same split in one character scan and applies the same operators,
+ * matching [SplitByWordSeparatorOp] and its post-processors; unsupported combinations return null.
+ */
+private class FastLineSplitter(
+    private val maxParts: Int,
+    private val removeBlankPart: Boolean,
+    private val mergeNearbyParts: MergeNearbyPartsOp?,
+    private val mergeUntilChar: MergeUntilCharOp?,
+) {
+
+    fun split(line: String): List<String> {
+        var parts: List<String> = splitByWordSeparator(line)
+        if (removeBlankPart) {
+            parts = parts.filter { it.isNotBlank() }
+        }
+        mergeNearbyParts?.let { parts = it.applyTo(parts) }
+        mergeUntilChar?.let { parts = it.applyTo(parts) }
+        return parts
+    }
+
+    /** Like `line.splitToSequence(WORD_REGEX, maxParts)`: at most maxParts parts, remainder in the last. */
+    private fun splitByWordSeparator(line: String): List<String> {
+        val result = ArrayList<String>(maxParts)
+        var segmentStart = 0
+        var index = 0
+        val length = line.length
+        while (index < length && result.size < maxParts - 1) {
+            if (!isWordSeparator(line[index])) {
+                index++
+                continue
+            }
+            result.add(line.substring(segmentStart, index))
+            var next = index
+            while (next < length && isWordSeparator(line[next])) {
+                next++
+            }
+            segmentStart = next
+            index = next
+        }
+        result.add(line.substring(segmentStart))
+        return result
+    }
+
+    companion object {
+
+        /** Character set of the Java regex `\s`; Unicode whitespace is not included. */
+        private fun isWordSeparator(c: Char): Boolean {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\u000C' || c == '\r'
+        }
+
+        fun of(splitOp: SplitToPartsOp, trimOps: List<TrimOp>): FastLineSplitter? {
+            if (trimOps.isNotEmpty()) return null
+            if (splitOp !is SplitByWordSeparatorOp) return null
+            if (splitOp.maxParts <= 0) return null
+
+            var removeBlankPart = false
+            var mergeNearby: MergeNearbyPartsOp? = null
+            var mergeUntilChar: MergeUntilCharOp? = null
+            for (op in splitOp.splitPostProcessOps) {
+                when (op) {
+                    is RemoveBlankPartOp -> {
+                        if (mergeNearby != null || mergeUntilChar != null) return null
+                        removeBlankPart = true
+                    }
+
+                    is MergeNearbyPartsOp -> {
+                        if (mergeNearby != null || mergeUntilChar != null) return null
+                        mergeNearby = op
+                    }
+
+                    is MergeUntilCharOp -> {
+                        if (mergeUntilChar != null) return null
+                        mergeUntilChar = op
+                    }
+
+                    else -> return null
+                }
+            }
+            return FastLineSplitter(splitOp.maxParts, removeBlankPart, mergeNearby, mergeUntilChar)
+        }
+    }
+}
+
+/** Match [MergeNearbyPartsOp] semantics, including discarding a partial merge. */
+private fun MergeNearbyPartsOp.applyTo(parts: List<String>): List<String> {
+    val result = ArrayList<String>(parts.size)
+    val merged = StringBuilder()
+    var index = 0
+    for (part in parts) {
+        when {
+            index < from -> result.add(part)
+            index in from until to -> merged.append(part).append(SPACE_STRING)
+            index == to -> {
+                merged.append(part)
+                result.add(merged.toString())
+            }
+
+            else -> result.add(part)
+        }
+        index++
+    }
+    return result
+}
+
+/** Match [MergeUntilCharOp] semantics. */
+private fun MergeUntilCharOp.applyTo(parts: List<String>): List<String> {
+    val result = ArrayList<String>(parts.size + 1)
+    val merged = StringBuilder()
+    if (targetChar == null) {
+        parts.forEachIndexed { index, part ->
+            if (index < start) {
+                result.add(part)
+            } else {
+                merged.append(part)
+            }
+        }
+        if (merged.isNotEmpty()) {
+            result.add(merged.toString())
+        }
+        return result
+    }
+
+    var index = 0
+    var mergedComplete = false
+    for (part in parts) {
+        if (index < start) {
+            result.add(part)
+        } else if (!mergedComplete && part.contains(targetChar)) {
+            merged.append(part.substringBefore(targetChar))
+            result.add(merged.toString())
+            val afterMergeChar = part.substringAfter(targetChar)
+            if (afterMergeChar.isNotBlank()) {
+                result.add(afterMergeChar)
+            }
+            mergedComplete = true
+        } else if (!mergedComplete) {
+            merged.append(part)
+        } else {
+            result.add(part)
+        }
+        index++
+    }
+    return result
+}
+
 interface ParseOp {
     val name: String
 
@@ -224,7 +407,7 @@ interface SplitToPartsOp : ParseOp {
 }
 
 /**
- * 后处理操作，指对分割后的部分进行处理，对每个部分进一步分割，或者合并相邻部分，或者移除空白部分等
+ * Post-processing operations on split parts: further splitting, merging or blank removal
  */
 interface SplitPostProcessOp : ParseOp
 

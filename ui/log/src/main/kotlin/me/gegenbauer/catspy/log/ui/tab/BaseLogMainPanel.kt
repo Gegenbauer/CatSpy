@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import me.gegenbauer.catspy.concurrency.ErrorEvent
 import me.gegenbauer.catspy.concurrency.UIScope
 import me.gegenbauer.catspy.configuration.Rotation
+import me.gegenbauer.catspy.configuration.SettingsManager
 import me.gegenbauer.catspy.context.Context
 import me.gegenbauer.catspy.context.ServiceManager
 import me.gegenbauer.catspy.databinding.bind.bindDual
@@ -116,7 +117,9 @@ abstract class BaseLogMainPanel : BaseTabPanel() {
     protected val logViewModel = LogViewModel()
     protected open val fullTableModel = LogTableModel(logViewModel)
     protected open val filteredTableModel = FilteredLogTableModel(logViewModel)
-    protected val logConf = LogConfiguration()
+    protected val logConf = LogConfiguration(
+        indexEnabled = SettingsManager.settings.logSettings.indexEnabled
+    )
 
     protected val isLogTableEmpty: Boolean
         get() = logViewModel.fullLogObservables.itemsFlow.value.isEmpty()

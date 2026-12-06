@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import me.gegenbauer.catspy.concurrency.AppScope
 import me.gegenbauer.catspy.concurrency.GIO
 import me.gegenbauer.catspy.configuration.SettingsManager
+import me.gegenbauer.catspy.file.IndexedLogStore
 import me.gegenbauer.catspy.file.appendExtension
 import me.gegenbauer.catspy.file.appendName
 import me.gegenbauer.catspy.file.appendPath
@@ -34,10 +35,14 @@ class DeviceLogProducer(
     val device: String,
     logConfiguration: LogConfiguration,
     override val dispatcher: CoroutineDispatcher = Dispatchers.GIO
-) : BaseLogProducer(logConfiguration) {
+) : BaseLogProducer(logConfiguration), IndexedLogSource {
     override val tempFile: File by lazy { getTempLogFile() }
     private val tempFileStream: OutputStream by lazy { BufferedOutputStream(tempFile.outputStream()) }
     private val processFetcher = AndroidProcessFetcher(device)
+    private var indexedStore: IndexedLogStore? = null
+    private var indexedItems: IndexedLogItemList? = null
+
+    override val isLive: Boolean = true
 
     private val commandExecutor by lazy {
         val logcatCommand = LogcatLogSupport.getLogcatCommand(SettingsManager.adbPath, device)
@@ -46,7 +51,31 @@ class DeviceLogProducer(
         CommandExecutorImpl(CommandProcessBuilder(logcatCommandWithBuffer.toCommandArray()))
     }
 
+    /** Index while writing, parse lines on demand, and resolve package names from the pid cache. */
+    override fun openIndexedItems(): IndexedLogItemList? {
+        indexedItems?.let { return it }
+        val store = indexedStore
+            ?: IndexedLogStore(tempFile.path, skipBlankLines = true)
+                .apply { openForAppend() }
+                .also { indexedStore = it }
+        return IndexedLogItemList(store, ::parseIndexedLine, null, false, linePreCheck = false, isLive = true)
+            .also { indexedItems = it }
+    }
+
+    override fun resetIndex() {
+        indexedStore?.reset()
+        indexedItems = null
+    }
+
+    private fun parseIndexedLine(line: String): List<String> {
+        val parts = parseLog(line).toMutableList()
+        val pid = parts.getOrNull(PART_INDEX_PID).orEmpty()
+        parts.add(PART_INDEX_PACKAGE, processFetcher.cachedPackageName(pid))
+        return parts
+    }
+
     override fun start(): Flow<Result<LogItem>> {
+        indexedStore?.let { return startIndexed(it) }
         val logcatOutput = commandExecutor.execute()
         return logcatOutput.onStart {
             processFetcher.init()
@@ -65,6 +94,24 @@ class DeviceLogProducer(
         }.onCompletion {
             moveToState(LogProducer.State.COMPLETE)
             flushTempFile()
+        }
+    }
+
+    private fun startIndexed(store: IndexedLogStore): Flow<Result<LogItem>> {
+        val logcatOutput = commandExecutor.execute()
+        return logcatOutput.onStart {
+            processFetcher.init()
+        }.map { result ->
+            result.map { line ->
+                suspender.checkSuspend()
+                store.append(line)
+                LogItem(0, emptyList())
+            }
+        }.onStart {
+            moveToState(LogProducer.State.RUNNING)
+        }.onCompletion {
+            moveToState(LogProducer.State.COMPLETE)
+            store.flush()
         }
     }
 
@@ -96,6 +143,8 @@ class DeviceLogProducer(
     override fun destroy() {
         super.destroy()
         commandExecutor.cancel()
+        indexedStore?.close()
+        indexedStore = null
     }
 
     private fun getTempLogFile(): File {

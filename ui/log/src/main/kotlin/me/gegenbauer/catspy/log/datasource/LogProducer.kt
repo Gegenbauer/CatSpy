@@ -46,6 +46,20 @@ interface LogProducer {
     }
 }
 
+/** A log source that provides a line-offset index. */
+interface IndexedLogSource {
+
+    /** Whether the source keeps growing; growing sources are remounted after a clear. */
+    val isLive: Boolean
+        get() = false
+
+    /** Build the index and return a lazy view, or null when indexing is unsupported. */
+    fun openIndexedItems(): IndexedLogItemList?
+
+    /** Discard indexed content when clearing logs. */
+    fun resetIndex() = Unit
+}
+
 class EmptyLogProducer(override val tempFile: File = File(EMPTY_STRING)) : LogProducer {
     override val dispatcher: CoroutineDispatcher
         get() = throw IllegalStateException("EmptyLogProducer should not use dispatcher")

@@ -12,6 +12,7 @@ import me.gegenbauer.catspy.log.ui.filter.FilterPropertyObserver
 import me.gegenbauer.catspy.utils.persistence.appendKeySeparator
 import me.gegenbauer.catspy.view.filter.FilterItem
 import me.gegenbauer.catspy.view.filter.getOrCreateFilterItem
+import me.gegenbauer.catspy.view.filter.mayMatchLine
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -202,6 +203,12 @@ class EmptyColumnFilterFactory : FilterFactory {
 fun interface ColumnFilter {
     fun filter(text: String): Boolean
 
+    /**
+     * Pre-check from raw text: false means the line cannot pass, so parsing can be skipped.
+     * The default true means no conclusion can be drawn.
+     */
+    fun mayMatchLine(line: String): Boolean = true
+
     companion object {
         val EMPTY = ColumnFilter { true }
 
@@ -213,6 +220,10 @@ fun interface ColumnFilter {
 class ContentFilter(private val filterItem: FilterItem) : ColumnFilter {
     override fun filter(text: String): Boolean {
         return filterItem.match(text)
+    }
+
+    override fun mayMatchLine(line: String): Boolean {
+        return filterItem.mayMatchLine(line)
     }
 
     override fun toString(): String {

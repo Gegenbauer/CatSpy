@@ -48,6 +48,12 @@ open class SettingsGroup(override val title: String) : ISettingsGroup {
         return rowLbl
     }
 
+    /** Add a component spanning the full row instead of the label column, for controls with their own title */
+    fun addFullRow(comp: JComponent) {
+        rows.add(Row(null, comp))
+        row++
+    }
+
     private fun createTableLayout(): TableLayout {
         val layout = TableLayout(
             doubleArrayOf(0.25, 0.05, 0.7),
@@ -61,8 +67,13 @@ open class SettingsGroup(override val title: String) : ISettingsGroup {
     override fun end() {
         gridPanel.layout = createTableLayout()
         rows.forEachIndexed { index, row ->
-            gridPanel.add(row.label, "0, $index")
-            gridPanel.add(row.component, "2, $index")
+            val rowLabel = row.label
+            if (rowLabel == null) {
+                gridPanel.add(row.component, "0, $index, 2, $index")
+            } else {
+                gridPanel.add(rowLabel, "0, $index")
+                gridPanel.add(row.component, "2, $index")
+            }
         }
     }
 
@@ -74,5 +85,5 @@ open class SettingsGroup(override val title: String) : ISettingsGroup {
         return title
     }
 
-    private class Row(val label: JLabel, val component: JComponent)
+    private class Row(val label: JLabel?, val component: JComponent)
 }

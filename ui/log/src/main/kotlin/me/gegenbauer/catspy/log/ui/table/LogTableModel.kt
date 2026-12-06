@@ -2,6 +2,7 @@ package me.gegenbauer.catspy.log.ui.table
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.gegenbauer.catspy.concurrency.CPU
@@ -14,6 +15,7 @@ import me.gegenbauer.catspy.databinding.bind.ObservableValueProperty
 import me.gegenbauer.catspy.glog.GLog
 import me.gegenbauer.catspy.java.ext.EMPTY_STRING
 import me.gegenbauer.catspy.log.BookmarkManager
+import me.gegenbauer.catspy.log.datasource.LazyLogItemList
 import me.gegenbauer.catspy.log.datasource.LogItem
 import me.gegenbauer.catspy.log.datasource.LogProducerManager
 import me.gegenbauer.catspy.log.datasource.LogViewModel
@@ -70,7 +72,8 @@ open class LogTableModel(
 
     private var _pageMetadata = PageMetadata()
     private val scope = ViewModelScope()
-    private var logItems = mutableListOf<LogItem>()
+    private var logItems: List<LogItem> = emptyList()
+    private var notifiedSize = 0
     private val eventListeners = Collections.synchronizedList(ArrayList<LogTableModelListener>())
     private val pageLogCache = mutableMapOf<Int, List<LogItem>>()
 
@@ -85,7 +88,9 @@ open class LogTableModel(
         scope.launch {
             logObservables.itemsFlow.collect { items ->
                 val oldItems = logItems
-                logItems = items.toMutableList()
+                // Reuse the lazy list reference instead of materialising all LogItems onto the heap
+                logItems = if (items is LazyLogItemList) items else items.toMutableList()
+                notifiedSize = logItems.size
                 fireChangeEvent(oldItems, logItems)
             }
         }
@@ -94,14 +99,34 @@ open class LogTableModel(
     private fun observeRepaintEvent() {
         scope.launch {
             logObservables.repaintEventFlow.collect {
+                syncAppendedRows()
                 getLogTable()?.repaint()
             }
         }
     }
 
+    /** Notify the table of appended rows in a growing live view to keep selection intact. */
+    private fun syncAppendedRows() {
+        val size = logItems.size
+        if (size <= notifiedSize) return
+        val from = notifiedSize
+        notifiedSize = size
+        recalculatePage()
+        fireTableChanged(
+            TableModelEvent(this, from, size - 1, TableModelEvent.ALL_COLUMNS, TableModelEvent.INSERT)
+        )
+        pageMetadata.updateValue(_pageMetadata)
+    }
+
     private fun fireChangeEvent(oldItems: List<LogItem>, newItems: List<LogItem>) {
-        recalculatePage() // 在表格 UI 更新之前重新计算页数信息，因为 UI 更新需要用到页数信息
-        if (oldItems.firstOrNull()?.num != newItems.firstOrNull()?.num) {
+        recalculatePage() // Recalculate page info before the table UI update that depends on it
+        val firstNumChanged = if (oldItems === newItems) {
+            false
+        } else {
+            oldItems is LazyLogItemList || newItems is LazyLogItemList
+                    || oldItems.firstOrNull()?.num != newItems.firstOrNull()?.num
+        }
+        if (firstNumChanged) {
             fireTableDataChanged()
             clearSelectedRows()
         } else if (newItems.isEmpty()) {
@@ -232,7 +257,15 @@ open class LogTableModel(
         }
 
         return withContext(Dispatchers.CPU) {
-            val idxFound = if (isNext) {
+            val idxFound = if (items is LazyLogItemList) {
+                items.findMatchIndex(
+                    startIndex = if (isNext) targetIndex else minIndex,
+                    endIndex = if (isNext) maxIndex else targetIndex + 1,
+                    isNext = isNext,
+                    predicate = { item -> searchFilterItem.matches(item.toString()) },
+                    isActive = { ensureActive(); true },
+                )
+            } else if (isNext) {
                 (targetIndex until maxIndex).firstOrNull {
                     searchFilterItem.matches(items[it].toString())
                 } ?: -1
@@ -270,23 +303,38 @@ open class LogTableModel(
     }
 
     override fun getRowIndexInAllPages(lineNumber: Int): Int {
-        for (logItem in logItems) {
-            if (logItem.num >= lineNumber) {
-                return logItems.indexOf(logItem)
+        var low = 0
+        var high = logItems.lastIndex
+        var result = -1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (logItems[mid].num >= lineNumber) {
+                result = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
             }
         }
-        return -1
+        return result
     }
 
     override fun getRowIndexInCurrentPage(lineNumber: Int): Int {
         val start = currentPage * pageSize
         val end = minOf((currentPage + 1) * pageSize, logItems.size)
-        for (i in start until end) {
-            if (logItems[i].num >= lineNumber) {
-                return i - start
+        if (start >= end) return -1
+        var low = start
+        var high = end - 1
+        var result = -1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (logItems[mid].num >= lineNumber) {
+                result = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
             }
         }
-        return -1
+        return if (result >= 0) result - start else -1
     }
 
     override fun <R> accessPageData(page: Int, action: (List<LogItem>) -> R): R {
@@ -342,7 +390,7 @@ open class LogTableModel(
         scope.cancel()
         viewModel.destroy()
         pageLogCache.clear()
-        logItems.clear()
+        logItems = emptyList()
         eventListeners.clear()
     }
 

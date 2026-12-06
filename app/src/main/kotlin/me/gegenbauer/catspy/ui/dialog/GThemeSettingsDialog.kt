@@ -47,6 +47,7 @@ class GThemeSettingsDialog(
         val groups = ArrayList<ISettingsGroup>()
         groups.add(AppearanceSettingsGroup(scope, this))
         groups.add(AdbSettingsGroup(scope, this))
+        groups.add(LogSettingsGroup(scope, this))
 
         tree = SettingsTree()
         tree.init(wrapGroupPanel, groups, selectedGroupIndex)
@@ -219,6 +220,7 @@ class GThemeSettingsDialog(
     companion object {
         const val GROUP_INDEX_APPEARANCE = 1
         const val GROUP_INDEX_ADB = 2
+        const val GROUP_INDEX_LOG = 3
 
         private const val DEFAULT_WINDOW_WIDTH = 1000
         private const val DEFAULT_WINDOW_HEIGHT = 600

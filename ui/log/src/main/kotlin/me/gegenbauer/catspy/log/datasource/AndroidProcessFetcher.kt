@@ -84,6 +84,9 @@ class AndroidProcessFetcher(private val device: String) {
         return packageNameCache[pid] ?: EMPTY_STRING
     }
 
+    /** Read the current cache so lazy parsing can resolve package names without suspending. */
+    fun cachedPackageName(pid: String): String = findProcessNameInCache(pid)
+
     private fun recordMissingPid(pid: String) {
         pidMissingCache[pid] = true
     }

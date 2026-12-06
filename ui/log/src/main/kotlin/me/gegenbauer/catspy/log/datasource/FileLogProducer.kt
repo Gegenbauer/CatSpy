@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOn
 import me.gegenbauer.catspy.concurrency.GIO
+import me.gegenbauer.catspy.file.IndexedLogStore
+import me.gegenbauer.catspy.log.serialize.SerializableLogParser
 import me.gegenbauer.catspy.log.ui.LogConfiguration
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
@@ -20,11 +22,31 @@ class FileLogProducer(
     private val logPath: String,
     logConfiguration: LogConfiguration,
     override val dispatcher: CoroutineDispatcher = Dispatchers.GIO
-) : BaseLogProducer(logConfiguration) {
+) : BaseLogProducer(logConfiguration), IndexedLogSource {
 
     override val tempFile: File = File(logPath)
 
     private var flowScope: ProducerScope<*>? = null
+    private var indexedStore: IndexedLogStore? = null
+
+    override fun openIndexedItems(): IndexedLogItemList? {
+        if (logPath.isBlank() || !tempFile.exists() || tempFile.isZipFile) return null
+        return IndexedLogStore(logPath, skipBlankLines = true).let { store ->
+            store.buildIndex()
+            indexedStore = store
+            IndexedLogItemList(store, ::parseLog, null, true, supportsLinePreCheck)
+        }
+    }
+
+    /** Whether parsed parts come only from splitting the raw line, allowing raw-text pre-checks. */
+    private val supportsLinePreCheck: Boolean
+        get() = (logParser as? SerializableLogParser)?.supportsLinePreCheck ?: false
+
+    override fun destroy() {
+        super.destroy()
+        indexedStore?.close()
+        indexedStore = null
+    }
 
     override fun start(): Flow<Result<LogItem>> {
         if (logPath.isBlank() || tempFile.exists().not()) {

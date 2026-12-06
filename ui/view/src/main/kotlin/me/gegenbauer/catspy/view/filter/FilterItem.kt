@@ -154,3 +154,29 @@ fun FilterItem.matches(text: String): Boolean {
         true
     }
 }
+
+/** Regex metacharacters that prevent literal pre-checking; `|` becomes OR branches. */
+private const val REGEX_META_CHARS = "\\^$.?*+()[]{}"
+
+/**
+ * Check from raw text whether this item may pass; false means parsing can be skipped.
+ *
+ * Parsed columns come from splitting the raw line, so regex-matched text is present in that line.
+ * Positive regexes are reduced to literal branches; a full token match in one branch means a possible hit.
+ * Return true when undecidable so the caller parses fully and never misses a match.
+ */
+fun FilterItem.mayMatchLine(line: String): Boolean {
+    val alternatives = positiveFilter.literalAlternatives() ?: return true
+    if (alternatives.isEmpty()) return true
+    val ignoreCase = positiveFilter.flags() and Pattern.CASE_INSENSITIVE != 0
+    return alternatives.any { tokens -> tokens.all { line.contains(it, ignoreCase) } }
+}
+
+private fun Pattern.literalAlternatives(): List<List<String>>? {
+    val source = pattern()
+    if (source.isEmpty()) return null
+    if (source.any { it in REGEX_META_CHARS }) return null
+    return source.split('|').map { alternative ->
+        alternative.trim().split(' ').filter { it.isNotEmpty() }
+    }
+}

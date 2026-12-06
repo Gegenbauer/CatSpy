@@ -74,14 +74,17 @@ data class GSettings(
         var dividerLocation: Int = DEFAULT_DIVIDER_LOCATION,
         var rotation: Int = Rotation.ROTATION_LEFT_RIGHT.ordinal,
         var font: Font = Font(size = DEFAULT_LOG_FONT_SIZE),
+        var indexEnabled: Boolean = DEFAULT_INDEX_ENABLED,
     ) : ISettings {
 
         override fun resetToDefault() {
             font = Font(size = DEFAULT_LOG_FONT_SIZE)
+            indexEnabled = DEFAULT_INDEX_ENABLED
         }
 
         companion object {
             private const val DEFAULT_DIVIDER_LOCATION = 500
+            const val DEFAULT_INDEX_ENABLED = true
         }
     }
 

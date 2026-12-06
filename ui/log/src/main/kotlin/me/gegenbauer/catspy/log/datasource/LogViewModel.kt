@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -113,6 +114,7 @@ class LogViewModel(
         filterLogTask.registerFilterStateObserver()
         filterLogTask.logProducerProvider = produceLogTask::logProducer
         produceLogTask.filterProvider = filterLogTask::composedFilter
+        produceLogTask.liveFilterStarter = filterLogTask::startLiveFilter
         produceLogTask.filterLogTaskCancellationHandle = filterLogTask::cancelAndJoin
     }
 
@@ -142,7 +144,8 @@ class LogViewModel(
     suspend fun saveLog(targetFile: File, isFilteredLog: Boolean): Result<File?> {
         return withContext(Dispatchers.GIO) {
             val repo = if (isFilteredLog) filteredLogRepo else fullLogRepo
-            val logs = repo.readLogItems { it.toList() }
+            // Lazy lists are not copied to the heap; snapshot only in-memory lists
+            val logs: List<LogItem> = repo.readLogItems { if (it is LazyLogItemList) it else it.toList() }
             Log.d(TAG, "[saveLog] targetLogFile=${targetFile.absolutePath}, logSize=${logs.size}")
             val taskName = STRINGS.ui.exportFileTaskTitle.get(targetFile.absolutePath)
             val task = Task(taskName, object : TaskHandle {
@@ -209,8 +212,10 @@ class LogViewModel(
     override fun clear() {
         fullLogRepo.clear()
         filteredLogRepo.clear()
+        filterLogTask.onLogCleared()
+        produceLogTask.resetIndexSource()
+        produceLogTask.restoreIndexSource()
     }
-
     override fun cancel() {
         produceLogTask.cancel()
         filterLogTask.cancel()
@@ -246,6 +251,7 @@ class LogViewModel(
 
         var filterProvider: () -> LogFilter = { LogFilter.default }
         var filterLogTaskCancellationHandle: suspend () -> Unit = {}
+        var liveFilterStarter: (IndexedLogItemList) -> Unit = {}
         var logProducer: LogProducer = EmptyLogProducer()
 
         private val logConf by lazy { contexts.getContext(LogConfiguration::class.java)!! }
@@ -281,7 +287,7 @@ class LogViewModel(
                     }
                 }
 
-                // 增加延迟，减少无意义任务的启动
+                // Delay briefly to avoid starting tasks that will be cancelled
                 delay(START_TASK_INTERVAL)
 
                 logProcessMutex.withLock {
@@ -354,6 +360,25 @@ class LogViewModel(
         }
 
         private suspend fun startProduceInternal(logProducer: LogProducer) {
+            val indexedItems = if (logConf.indexEnabled) {
+                (logProducer as? IndexedLogSource)?.openIndexedItems()
+            } else {
+                null
+            }
+            if (indexedItems != null) {
+                Log.d(TAG, "[startProduceInternal] indexed mode, lines=${indexedItems.size}")
+                fullLogRepo.submitLazyItems(indexedItems)
+                filteredLogRepo.submitLazyItems(indexedItems)
+                liveFilterStarter(indexedItems)
+                // Static files are already indexed; only live sources need to drive collection
+                if ((logProducer as? IndexedLogSource)?.isLive == true) {
+                    logProducer.start().collect { result ->
+                        suspender.checkSuspend()
+                        result.exceptionOrNull()?.let { eventFlow.tryEmit(ErrorEvent(it)) }
+                    }
+                }
+                return
+            }
 
             fun onLogItemReceived(logItem: LogItem) {
                 val logFilter = filterProvider()
@@ -388,6 +413,20 @@ class LogViewModel(
             suspender.enable()
         }
 
+        fun resetIndexSource() {
+            (logProducer as? IndexedLogSource)?.resetIndex()
+        }
+
+        /** Remount a growing source after a clear so new lines still reach the view. */
+        fun restoreIndexSource() {
+            val source = logProducer as? IndexedLogSource ?: return
+            if (!source.isLive || !logProducer.isActive) return
+            val items = source.openIndexedItems() ?: return
+            fullLogRepo.submitLazyItems(items)
+            filteredLogRepo.submitLazyItems(items)
+            liveFilterStarter(items)
+        }
+
         override fun resume() {
             suspender.disable()
             logProducer.resume()
@@ -420,6 +459,7 @@ class LogViewModel(
 
         private var hasPendingUpdateFilterTask = false
         private var updateFilterTask: Job? = null
+        private var tailJob: Job? = null
 
         var composedFilter: ComposedFilter = ComposedFilter(logFilter, fullModeState, bookmarkModeState)
 
@@ -446,7 +486,7 @@ class LogViewModel(
                     }
                 }
 
-                // 增加延迟，减少无意义任务的启动
+                // Delay briefly to avoid starting tasks that will be cancelled
                 delay(START_TASK_INTERVAL)
 
                 Log.d(TAG, "[updateFilter] start, filter=$composedFilter")
@@ -464,26 +504,38 @@ class LogViewModel(
                     producer.get().takeIf { producerRunning.get() }?.resume()
                 }
 
-                launch { playFakeLoadingAnimation() }
-
                 Log.d(TAG, "[updateFilter] producerRunning=${producerRunning.get()}")
                 producer.get().pause()
                 logUpdater.updateFilteredLogTriggerCount(true)
+                // invokeOnCompletion ends loading; this only enforces the minimum display time
+                val filterStart = System.currentTimeMillis()
                 filterLog(newComposedFilter)
+                val filterCost = System.currentTimeMillis() - filterStart
+                if (filterCost < FILTER_LOADING_ANIM_MIN_DURATION) {
+                    delay(FILTER_LOADING_ANIM_MIN_DURATION - filterCost)
+                }
             }
         }
 
-        private suspend fun playFakeLoadingAnimation() {
-            delay(FILTER_LOADING_ANIM_MIN_DURATION)
-            filteredLogRepo.submitLogItems()
-            filteredLogRepo.onLoadingEnd()
-        }
+        private fun CoroutineScope.filterLog(
+            filter: LogFilter,
+            fullItems: List<LogItem> = fullLogRepo.readLogItems { it }
+        ) {
+            if (fullItems is IndexedLogItemList) {
+                val active = { isActive }
+                measureTimeMillis {
+                    val limit = fullItems.size
+                    val matched = fullItems.collectMatchingLines(filter, isActive = active, to = limit)
+                    if (!active()) return@measureTimeMillis
+                    val lines = LogLineNumbers(matched)
+                    Log.d(TAG, "[filterLog] indexed mode, matched=${lines.size()}")
+                    filteredLogRepo.submitLazyItems(fullItems.mapped(lines))
+                    startTailFilter(fullItems, filter, lines, limit)
+                }.let { Log.d(TAG, "[filterLog] indexed cost=${formatDuration(it)}") }
+                return
+            }
 
-        private fun CoroutineScope.filterLog(filter: LogFilter) {
-            val batchSize = FILTER_BATCH_SIZE
-            val fullItems = fullLogRepo.readLogItems { it.toList() }
-            val batches = fullItems.chunked(batchSize)
-
+            val batches = fullItems.toList().chunked(FILTER_BATCH_SIZE)
             measureTimeMillis {
                 filteredLogRepo.writeLogItems { filteredItems ->
                     filteredItems.clear()
@@ -500,8 +552,7 @@ class LogViewModel(
 
                     runBlocking {
                         deferredResults.forEach { deferred ->
-                            val filteredBatch = deferred.await()
-                            filteredItems.addAll(filteredBatch)
+                            filteredItems.addAll(deferred.await())
                         }
                         filteredLogRepo.submitLogItems()
                     }
@@ -512,6 +563,48 @@ class LogViewModel(
         fun registerFilterStateObserver() {
             fullModeState.observe { updateFilter(logFilter, true) }
             bookmarkModeState.observe { updateFilter(logFilter, true) }
+        }
+
+        /** Run the first filter when a live indexed source is ready, without loading state or pause. */
+        fun startLiveFilter(items: IndexedLogItemList) {
+            scope.launch {
+                logProcessMutex.withLock {
+                    updateFilterTask?.cancelAndJoin()
+                    updateFilterTask = coroutineContext.job
+                }
+                filterLog(composedFilter, items)
+            }
+        }
+
+        /** Append matches from newly added lines to the filtered view as the indexed list grows. */
+        private fun startTailFilter(
+            items: IndexedLogItemList,
+            filter: LogFilter,
+            lines: LogLineNumbers,
+            scannedFrom: Int
+        ) {
+            tailJob?.cancel()
+            if (!items.isLive) {
+                tailJob = null
+                return
+            }
+            tailJob = scope.launch {
+                var scanned = scannedFrom
+                while (isActive) {
+                    delay(TAIL_FILTER_INTERVAL)
+                    val total = items.size
+                    if (total <= scanned) continue
+                    val matched = items.collectMatchingLines(filter, isActive = { isActive }, from = scanned, to = total)
+                    matched.forEach { lines.append(it) }
+                    scanned = total
+                    filteredLogRepo.submitLogItems(true)
+                }
+            }
+        }
+
+        fun onLogCleared() {
+            tailJob?.cancel()
+            tailJob = null
         }
 
         fun unregisterFilterStateObserver() {
@@ -536,6 +629,7 @@ class LogViewModel(
 
         override fun cancel() {
             updateFilterTask?.cancel()
+            tailJob?.cancel()
         }
 
         override suspend fun cancelAndJoin() {
@@ -581,6 +675,7 @@ class LogViewModel(
         private const val PRODUCE_LOADING_ANIM_MIN_DURATION = 500L
         private const val FILTER_LOADING_ANIM_MIN_DURATION = 100L
         private const val FILTER_BATCH_SIZE = 100000
+        private const val TAIL_FILTER_INTERVAL = 100L
     }
 }
 

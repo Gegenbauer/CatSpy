@@ -15,6 +15,12 @@ fun interface LogFilter {
      */
     fun match(item: LogItem): Boolean
 
+    /**
+     * Pre-check from raw text: [LogItem] needs parsing, but a raw-line miss can be decided early,
+     * so returning false skips parsing. True means the caller must parse fully.
+     */
+    fun mayMatch(line: String): Boolean = true
+
     companion object {
         val default = LogFilter { true }
     }
@@ -32,6 +38,10 @@ class DefaultLogFilter(
             val filter = filterInfo.filter
             filter.isEmpty || filter.filter(item.getPart(partIndex))
         }
+    }
+
+    override fun mayMatch(line: String): Boolean {
+        return filters.all { it.filter.mayMatchLine(line) }
     }
 
     override fun equals(other: Any?): Boolean {

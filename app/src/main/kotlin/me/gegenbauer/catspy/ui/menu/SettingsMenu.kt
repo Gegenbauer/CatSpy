@@ -19,7 +19,7 @@ import javax.swing.JMenu
 import javax.swing.JMenuItem
 
 class SettingsMenu(override val contexts: Contexts = Contexts.default) : GMenu(), Context {
-    private val itemThemeSettings = JMenuItem(STRINGS.ui.menuTheme).apply {
+    private val itemPreferences = JMenuItem(STRINGS.ui.preferences).apply {
         icon = GIcons.Menu.Settings.get(MENU_ITEM_ICON_SIZE, MENU_ITEM_ICON_SIZE)
         addActionListener {
             val frame: JFrame = this@SettingsMenu.findFrameFromParent()
@@ -55,7 +55,7 @@ class SettingsMenu(override val contexts: Contexts = Contexts.default) : GMenu()
     init {
         text = STRINGS.ui.menuSettings
         mnemonic = KeyEvent.VK_S
-        add(itemThemeSettings)
+        add(itemPreferences)
         add(logFormatCustomizationMenu)
         addSeparator()
         debugMenu.add(globalDebug)
